@@ -1,0 +1,20 @@
+[package]
+name = "rcal-radio-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "UCI CAL-to-UDP radio bridge for OMS messages"
+
+[[bin]]
+name = "rcal_radio_bridge"
+path = "src/bin/rcal_radio_bridge.rs"
+
+[dependencies]
+rcal        = { version = "3", features = ["service","bridge","exi","compression","dds"] }
+rcal_macros = { version = "3" }
+rusty_enet  = "0.3"
+glob        = "0.3"
+tokio       = { version = "1", features = ["full"] }
+tokio-util  = { version = "0.7", features = ["default", "rt"] }
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1"
+slog        = "2"
