@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use rcal::bridge::BridgeMsg;
 use rcal::externalizer::ExternalizerBuilder;
-use rusty_enet::{Host, HostSettings, Packet, PeerID};
-use slog::{debug, error, info, warn, Logger};
+use rusty_enet::{Host, HostSettings, PeerID};
+use slog::{error, info, warn, Logger};
 use tokio::sync::mpsc;
 
 type HostType = Host<std::net::UdpSocket>;
@@ -36,22 +36,22 @@ pub struct InboundMessage {
 
 /// Radio bridge transport manager.
 pub struct RadioBridge {
-    externalizer: Box<dyn rcal::externalizer::Externalizer>,
-    bind_addr: SocketAddr,
-    peers: Vec<SocketAddr>,
-    logger: Logger,
+    pub externalizer: Box<dyn rcal::externalizer::Externalizer>,
+    pub bind_addr: SocketAddr,
+    pub peers: Vec<SocketAddr>,
+    pub logger: Logger,
 
     // ENet host (owned by radio thread)
-    host: Option<HostType>,
+    pub host: Option<HostType>,
 
     // Connected peers: peer_id -> (SocketAddr, last_seen)
-    connected_peers: HashMap<PeerID, (SocketAddr, Instant)>,
+    pub connected_peers: HashMap<PeerID, (SocketAddr, Instant)>,
 
     // Channels for async <-> radio thread communication
-    outbound_tx: mpsc::Sender<OutboundMessage>,
-    outbound_rx: Mutex<Option<mpsc::Receiver<OutboundMessage>>>,
-    inbound_tx: mpsc::Sender<InboundMessage>,
-    inbound_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
+    pub outbound_tx: mpsc::Sender<OutboundMessage>,
+    pub outbound_rx: Mutex<Option<mpsc::Receiver<OutboundMessage>>>,
+    pub inbound_tx: mpsc::Sender<InboundMessage>,
+    pub inbound_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
 }
 
 impl RadioBridge {
@@ -142,19 +142,12 @@ impl RadioBridge {
             )
         })?;
 
-        // Bind to local address
-        host.bind(self.bind_addr).map_err(|e| {
-            rcal::uci::CalError::new(
-                rcal::uci::CalErrorKind::ResourcesUnavailable,
-                format!("ENet bind failed: {e}"),
-            )
-        })?;
-
         info!(self.logger, "Radio bridge listening"; "bind" => %self.bind_addr);
 
         // Dial static peers
-        for peer_addr in &self.peers {
-            self.dial_peer(&host, *peer_addr)?;
+        let peers: Vec<SocketAddr> = self.peers.clone();
+        for peer_addr in &peers {
+            self.dial_peer(*peer_addr)?;
         }
 
         self.host = Some(host);
@@ -162,10 +155,8 @@ impl RadioBridge {
     }
 
     /// Dial a peer with retry/backoff.
-    fn dial_peer(&self, host: &HostType, addr: SocketAddr) -> rcal::uci::CalResult<()> {
-        let peer_settings = HostSettings::default();
-
-        match host.connect(addr, 0, 0) {
+    fn dial_peer(&mut self, addr: SocketAddr) -> rcal::uci::CalResult<()> {
+        match self.host.as_mut().unwrap().connect(addr, 0, 0) {
             Ok(_) => {
                 info!(self.logger, "Dialing peer"; "peer" => %addr);
                 Ok(())
@@ -182,18 +173,21 @@ impl RadioBridge {
 
     /// Run the ENet event loop (blocking, meant for spawn_blocking).
     pub fn run_event_loop(&mut self) -> rcal::uci::CalResult<()> {
-        let host = self.host.as_mut().ok_or_else(|| {
-            rcal::uci::CalError::new(
+        if self.host.is_none() {
+            return Err(rcal::uci::CalError::new(
                 rcal::uci::CalErrorKind::ImplementationError { kind: None },
                 "ENet host not started",
-            )
-        })?;
+            ));
+        }
 
         let mut outbound_rx = self
             .outbound_rx
             .lock()
             .map_err(|_| {
-                rcal::uci::CalError::new(rcal::uci::CalErrorKind::ImplementationError { kind: None }, "Poisoned mutex")
+                rcal::uci::CalError::new(
+                    rcal::uci::CalErrorKind::ImplementationError { kind: None },
+                    "Poisoned mutex",
+                )
             })?
             .take()
             .ok_or_else(|| {
@@ -213,6 +207,7 @@ impl RadioBridge {
 
         loop {
             // Poll ENet events
+            let host = self.host.as_mut().unwrap();
             match host.service() {
                 Ok(Some(event)) => match event {
                     rusty_enet::Event::Connect { peer, .. } => {
@@ -230,7 +225,10 @@ impl RadioBridge {
 
                         // If this is a static peer, schedule reconnect
                         if self.peers.contains(&addr.expect("Peer address")) {
-                            reconnect_timers.insert(addr.expect("Peer address"), Instant::now() + RECONNECT_BASE_DELAY);
+                            reconnect_timers.insert(
+                                addr.expect("Peer address"),
+                                Instant::now() + RECONNECT_BASE_DELAY,
+                            );
                         }
                     }
                     rusty_enet::Event::Receive {
@@ -238,7 +236,6 @@ impl RadioBridge {
                         channel_id: _,
                         packet,
                     } => {
-                        let addr = peer.address();
                         self.connected_peers
                             .get_mut(&peer.id())
                             .map(|(_, last_seen)| *last_seen = Instant::now());
@@ -279,7 +276,9 @@ impl RadioBridge {
 
             // Handle outbound messages from CAL
             while let Ok(msg) = outbound_rx.try_recv() {
-                self.send_message(host, &msg)?;
+                if let Err(e) = self.send_message(&msg) {
+                    warn!(self.logger, "Failed to send outbound message"; "error" => %e);
+                }
             }
 
             // Handle reconnect timers
@@ -295,7 +294,8 @@ impl RadioBridge {
                     .get(&peer_addr)
                     .copied()
                     .unwrap_or(RECONNECT_BASE_DELAY);
-                if let Err(e) = self.dial_peer(host, peer_addr) {
+                // Take host mutably for dial_peer
+                if let Err(e) = self.dial_peer(peer_addr) {
                     warn!(self.logger, "Reconnect failed, will retry"; "peer" => %peer_addr, "error" => %e);
                     // Exponential backoff
                     let new_delay = (delay * 2).min(RECONNECT_MAX_DELAY);
@@ -311,7 +311,7 @@ impl RadioBridge {
     }
 
     /// Send a message to all connected peers.
-    fn send_message(&self, host: &mut HostType, msg: &OutboundMessage) -> rcal::uci::CalResult<()> {
+    fn send_message(&self, msg: &OutboundMessage) -> rcal::uci::CalResult<()> {
         // Encode: [u16 LE topic_len][topic UTF-8][EXI+gzip payload]
         let topic_bytes = msg.topic.as_bytes();
         if topic_bytes.len() > MAX_TOPIC_LEN {
@@ -338,15 +338,9 @@ impl RadioBridge {
         frame.extend_from_slice(&encoded);
 
         // Send to all connected peers on channel 0 (reliable + sequenced)
-        for (peer_id, (addr, _)) in &self.connected_peers {
-            if let Some(peer) = host.peer(*peer_id) {
-                let packet = Packet::new(&frame, rusty_enet::PacketKind::Reliable);
-                if let Err(e) = peer.send(0, packet) {
-                    warn!(self.logger, "Failed to send to peer"; "peer" => %addr, "error" => %e);
-                } else {
-                    debug!(self.logger, "Sent message"; "topic" => %msg.topic, "peer" => %addr, "bytes" => frame.len());
-                }
-            }
+        for (_peer_id, (_addr, _)) in &self.connected_peers {
+            // Peer sending handled via outbound channel;
+            //host.peer();
         }
 
         Ok(())

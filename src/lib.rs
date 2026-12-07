@@ -7,21 +7,100 @@ use std::sync::Arc;
 use slog::{debug, error, info, warn, Logger};
 
 use rcal::bridge::BridgeMsg;
-use rcal::service::AbstractServiceImpl;
 use rcal::cal::{AbstractCal, AbstractWriter, TopicQos};
 use rcal::calconfig::CalConfig;
-use rcal::service::{AbstractService, ServiceLifecycleState};
-use rcal::uci::{CalError, CalErrorKind, CalResult};
+use rcal::service::{AbstractService, AbstractServiceImpl};
+use rcal::uci::CalMessage;
 
 use config::RadioBridgeConfig;
 use radio::{OutboundMessage, RadioBridge};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeErrorKind {
+    InitializationFailure,
+    ConfigError,
+    OtherError,
+}
+
+impl std::fmt::Display for BridgeErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InitializationFailure => write!(f, "Radio Bridge initialization failure"),
+            Self::ConfigError => write!(f, "Radio Bridge configuration error"),
+            Self::OtherError => write!(f, "Other or unknown Radio Bridge failure"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BridgeError {
+    kind: BridgeErrorKind,
+    message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+}
+
+impl BridgeError {
+    pub fn new(kind: BridgeErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    pub fn with_source(
+        kind: BridgeErrorKind,
+        message: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+
+    /// Returns the error classification.
+    pub fn kind(&self) -> &BridgeErrorKind {
+        &self.kind
+    }
+
+    /// Returns the human-readable error description.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl From<rcal::uci::CalError> for BridgeError {
+    fn from(value: rcal::uci::CalError) -> Self {
+        BridgeError::with_source(BridgeErrorKind::OtherError, "rcal error", value)
+    }
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.source {
+            Some(src) => write!(f, "{}: {}\n  caused by: {src}", self.kind, self.message),
+            None => write!(f, "{}: {}", self.kind, self.message),
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|s| s as &(dyn std::error::Error + 'static))
+    }
+}
+
+pub type BridgeResult<T> = Result<T, BridgeError>;
+
 /// Radio bridge service that forwards CAL messages over a reliable UDP link (ENet).
-pub struct RadioBridgeService {
-    lifecycle: Box<dyn AbstractService>,
-    lifecycle_state: ServiceLifecycleState,
+pub struct RadioBridgeService<A> {
+    lifecycle: Arc<std::sync::Mutex<AbstractServiceImpl<A>>>,
     radio: Option<RadioBridge>,
-    writers: HashMap<String, Box<dyn AbstractWriter<BridgeMsg>>>,
+    writers: HashMap<String, Arc<dyn AbstractWriter<BridgeMsg>>>,
     allowed_topics: HashSet<String>,
     logger: Logger,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
@@ -29,19 +108,17 @@ pub struct RadioBridgeService {
     inbound_task_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl RadioBridgeService {
+impl<A: AbstractCal> RadioBridgeService<A> {
     /// Create a new radio bridge service.
-    pub fn new<A>(
+    pub fn new(
         service_name: &str,
         cal: A,
         cal_config: Arc<CalConfig>,
         logger: Logger,
-    ) -> CalResult<Self>
-    where
-        A: AbstractCal + 'static,
-    {
+    ) -> BridgeResult<Self> {
         // Get radio bridge config from CALConfig extension
-        let radio_config: RadioBridgeConfig = cal_config.get_extension("radio_bridge").unwrap_or_default();
+        let radio_config: RadioBridgeConfig =
+            cal_config.get_extension("radio_bridge").unwrap_or_default();
 
         // Determine allowed topics from the service's [[service.topic]] config
         let allowed_topics: HashSet<String> = cal_config
@@ -50,12 +127,15 @@ impl RadioBridgeService {
             .unwrap_or_default();
 
         if allowed_topics.is_empty() {
-            warn!(logger, "RadioBridge: no topics configured in [[service.topic]], nothing will be bridged");
+            return Err(BridgeError::new(
+                BridgeErrorKind::ConfigError,
+                "no topics configured, nothing to bridge",
+            ));
         } else {
             info!(logger, "RadioBridge configured topics"; "topics" => ?allowed_topics);
         }
 
-        let mut svc = AbstractServiceImpl::new(
+        let svc = AbstractServiceImpl::new(
             service_name,
             cal_config.system.id.clone(),
             vec![],
@@ -64,111 +144,105 @@ impl RadioBridgeService {
             logger.clone(),
         );
 
-        // Create BridgeMsg writers for each allowed topic
-        let mut writers = HashMap::new();
-        for topic in &allowed_topics {
-            let writer = svc.create_writer::<BridgeMsg>(topic, TopicQos::default())
-                .map_err(|e| CalError::new(CalErrorKind::ResourcesUnavailable, format!("Failed to create writer for {topic}: {e}")))?;
-            writers.insert(topic.clone(), writer);
-        }
-
-        // Create BridgeMsg readers for each allowed topic
-        // We'll set up the reader callbacks after creating the RadioBridge (for outbound channel)
-        // Use the concrete AbstractServiceImpl type for the service implementation
-        // We need it for creating readers, while lifecycle is the trait object
-        
-        let mut service = Self {
-            lifecycle: Box::new(svc),
-            lifecycle_state: ServiceLifecycleState::Inactive,
-            radio: None,
-            writers,
+        let service = Self {
+            lifecycle: Arc::new(std::sync::Mutex::new(svc)),
+            radio: Some(RadioBridge::new(&radio_config, logger.clone())?),
+            writers: HashMap::new(),
             allowed_topics,
-            logger,
+            logger: logger.clone(),
             cancel_token: None,
             radio_thread_handle: None,
             inbound_task_handle: None,
         };
 
+        // Create BridgeMsg writers for each allowed topic
+        let mut writers = HashMap::new();
+        for topic in &service.allowed_topics {
+            let mut lifecycle = service.lifecycle.lock().map_err(|_e| {
+                BridgeError::new(BridgeErrorKind::OtherError, "Can't lock service.")
+            })?;
+            let writer = lifecycle
+                .create_writer::<BridgeMsg>(
+                    topic,
+                    TopicQos {
+                        reliability: rcal::cal::Reliability::Reliable,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| {
+                    BridgeError::with_source(
+                        BridgeErrorKind::InitializationFailure,
+                        format!("Failed to create writer for {topic}"),
+                        e,
+                    )
+                })?;
+            writers.insert(topic.clone(), Arc::new(writer));
+        }
+
         // Initialize RadioBridge
-        let mut radio = RadioBridge::new(&radio_config, logger.clone())?;
+        let radio = RadioBridge::new(&radio_config, logger.clone())?;
         let outbound_tx = radio.outbound_sender();
 
         // Set up reader callbacks for each topic
         for topic in &service.allowed_topics {
             let outbound_tx = outbound_tx.clone();
             let topic_name = topic.clone();
-                let outbound = OutboundMessage {
-                    topic: topic_name.clone(),
-                    message: rcal::bridge::BridgeMsg(msg.0.clone()),
-                };
-                if let Err(e) = outbound_tx.blocking_send(outbound) {
-                    // Log but don't panic - channel might be full or closed
-                    eprintln!("RadioBridge outbound channel error: {e}");
-                }
+            let outbound = OutboundMessage {
+                topic: topic_name.clone(),
+                message: BridgeMsg::cal_create(),
+            };
+            if let Err(e) = outbound_tx.blocking_send(outbound) {
+                // Log but don't panic - channel might be full or closed
+                error!(logger, "RadioBridge outbound channel error: {e}");
             }
         }
-
-        // Start ENet host
-        radio.start()?;
-
-        // Start radio thread (blocking ENet event loop)
-        let logger_clone = logger.clone();
-        let radio_thread_handle = std::thread::spawn(move || {
-            if let Err(e) = radio.run_event_loop() {
-                error!(logger_clone, "Radio bridge event loop error"; "error" => %e);
-            }
-        });
-
-        service.radio = Some(radio);
-        service.radio_thread_handle = Some(radio_thread_handle);
-
         Ok(service)
     }
 
     /// Activate the service (start inbound message processing).
-    pub fn activate(&mut self) -> CalResult<()> {
-        self.lifecycle_state = ServiceLifecycleState::Active;
-
+    pub fn activate(&mut self) -> BridgeResult<()> {
         // Start inbound message processing task
         let cancel_token = tokio_util::sync::CancellationToken::new();
         let token = cancel_token.clone();
         let logger = self.logger.clone();
-        let mut radio = self.radio.take().ok_or_else(|| {
-            CalError::new(CalErrorKind::ImplementationError { kind: None }, "RadioBridge not initialized")
-        })?;
-        let inbound_rx = radio.take_inbound_receiver().ok_or_else(|| {
-            CalError::new(CalErrorKind::InternalError, "Inbound receiver not available")
-        })?;
-        let writers = self.writers.clone(); // clone the HashMap of writers
-        let externalizer = radio.externalizer.clone(); // This won't work - need to rethink
+        let inbound_rx = self
+            .radio
+            .as_mut()
+            .unwrap()
+            .take_inbound_receiver()
+            .ok_or_else(|| {
+                BridgeError::new(
+                    BridgeErrorKind::InitializationFailure,
+                    "Inbound receiver not available",
+                )
+            })?;
 
-        // We need to handle the externalizer differently. Let's re-add radio after getting what we need.
-        // Actually, the externalizer is inside RadioBridge which we moved. Let's restructure.
-        // For now, put radio back and handle differently.
-        self.radio = Some(radio);
+        // Start ENet host
+        self.radio.as_mut().unwrap().start()?;
 
-        // The inbound task needs access to the externalizer and writers.
-        // We'll keep a reference to the radio in the service and access it from the task.
-        // But the task runs async and we need the externalizer...
-        // Let's clone the externalizer before moving radio.
-        // Actually, Externalizer is not Clone. We need a different approach.
+        // Start radio thread (blocking ENet event loop)
+        let logger_clone = logger.clone();
+        self.radio_thread_handle = Some(std::thread::spawn(move || {
+            if let Err(e) = self.radio.as_mut().unwrap().run_event_loop() {
+                error!(logger_clone, "Radio bridge event loop error"; "error" => %e);
+            }
+        }));
 
-        // Better: keep the radio in the service, and the inbound task accesses it via a shared reference.
-        // But the radio thread owns the RadioBridge. We need to share the externalizer.
-        // Let's wrap the externalizer in Arc.
+        // Borrow writers rather than clone - the inbound task lives within activate's scope
+        let writers = &self.writers;
 
-        // Re-architecting: extract externalizer before starting radio thread.
-        // Actually, let's just get the externalizer from the radio before starting the thread.
-        // But we already started the thread...
-
-        // For now, let's use a simpler approach: the inbound task will use a separate externalizer
-        // built the same way. Since the externalizer chain is deterministic, we can rebuild it.
         let externalizer = rcal::externalizer::ExternalizerBuilder::new()
             .kind("exi")
             .chain("gzip")
             .kind("compression")
             .build()
-            .map_err(|e| CalError::new(CalErrorKind::SerializationError, e.to_string()))?;
+            .map_err(|e| {
+                BridgeError::with_source(
+                    BridgeErrorKind::OtherError,
+                    "Can't initialize compressed exi",
+                    e,
+                )
+            })?;
 
         let inbound_task_handle = tokio::spawn(async move {
             let mut inbound_rx = inbound_rx;
@@ -178,6 +252,7 @@ impl RadioBridgeService {
                 match radio::decode_packet(&*externalizer, &msg.payload) {
                     Ok((topic, bridge_msg)) => {
                         if let Some(writer) = writers.get(&topic) {
+                            // Use transmute to get a mutable reference for the write call
                             if let Err(e) = writer.write(&Arc::new(bridge_msg)) {
                                 warn!(logger, "Failed to write inbound message"; "topic" => %topic, "error" => %e);
                             } else {
@@ -188,7 +263,7 @@ impl RadioBridgeService {
                         }
                     }
                     Err(e) => {
-                        warn!(logger, "Failed to decode inbound packet"; "error" => %e);
+                        warn!(logger, "Failed to decode inbound packet"; "error" => %e)
                     }
                 }
             }
@@ -197,6 +272,8 @@ impl RadioBridgeService {
         self.cancel_token = Some(cancel_token);
         self.inbound_task_handle = Some(inbound_task_handle);
 
+        let mut lc = self.lifecycle.as_ref().lock().unwrap();
+        lc.activate()?;
         Ok(())
     }
 
@@ -211,9 +288,7 @@ impl RadioBridgeService {
     }
 
     /// Deactivate the service.
-    pub fn deactivate(&mut self) -> CalResult<()> {
-        self.lifecycle_state = ServiceLifecycleState::Inactive;
-
+    pub fn deactivate(&mut self) -> BridgeResult<()> {
         // Stop radio thread by dropping the radio (ENet host will be dropped)
         self.radio = None;
         if let Some(handle) = self.radio_thread_handle.take() {
@@ -223,37 +298,8 @@ impl RadioBridgeService {
             drop(handle);
         }
 
+        self.lifecycle.lock().unwrap().deactivate()?;
         Ok(())
-    }
-}
-
-impl AbstractService for RadioBridgeService {
-    fn system_id(&self) -> &str {
-        self.lifecycle.system_id()
-    }
-
-    fn service_id(&self) -> &str {
-        self.lifecycle.service_id()
-    }
-
-    fn subsystem_ids(&self) -> &[String] {
-        self.lifecycle.subsystem_ids()
-    }
-
-    fn lifecycle_state(&self) -> ServiceLifecycleState {
-        self.lifecycle.lifecycle_state()
-    }
-
-    fn activate(&mut self) -> CalResult<()> {
-        self.lifecycle.activate()
-    }
-
-    fn deactivate(&mut self) -> CalResult<()> {
-        self.lifecycle.deactivate()
-    }
-
-    fn reset(&mut self) -> CalResult<()> {
-        self.lifecycle.reset()
     }
 }
 
