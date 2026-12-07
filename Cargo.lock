@@ -661,6 +661,7 @@ dependencies = [
  "slog",
  "tokio",
  "tokio-util",
+ "toml",
 ]
 
 [[package]]

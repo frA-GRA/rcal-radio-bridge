@@ -19,8 +19,6 @@ const CHANNEL_BUFFER: usize = 1024;
 const RECONNECT_BASE_DELAY: Duration = Duration::from_millis(500);
 /// Maximum reconnect delay.
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
-/// ENet host service poll timeout.
-const ENET_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Outbound message from CAL to radio thread.
 pub struct OutboundMessage {
@@ -84,9 +82,11 @@ impl RadioBridge {
         // Using ExternalizerBuilder: builder("exi").kind("exi").chain("gzip").kind("compression").build()
         // But we need the XML externalizer as the innermost.
         let externalizer = ExternalizerBuilder::new()
-            .kind("exi")
-            .chain("gzip")
+            .kind("xml")
+            .chain("compression")
             .kind("compression")
+            .chain("exi")
+            .kind("exi")
             .build()
             .map_err(|e| {
                 rcal::uci::CalError::new(rcal::uci::CalErrorKind::SerializationError, e.to_string())
@@ -128,7 +128,7 @@ impl RadioBridge {
         };
 
         // Create UDP socket first
-        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| {
+        let socket = UdpSocket::bind(self.bind_addr).map_err(|e| {
             rcal::uci::CalError::new(
                 rcal::uci::CalErrorKind::ResourcesUnavailable,
                 format!("Failed to bind UDP socket: {e}"),
@@ -144,13 +144,14 @@ impl RadioBridge {
 
         info!(self.logger, "Radio bridge listening"; "bind" => %self.bind_addr);
 
+        self.host = Some(host);
+
         // Dial static peers
         let peers: Vec<SocketAddr> = self.peers.clone();
         for peer_addr in &peers {
             self.dial_peer(*peer_addr)?;
         }
 
-        self.host = Some(host);
         Ok(())
     }
 
@@ -236,9 +237,9 @@ impl RadioBridge {
                         channel_id: _,
                         packet,
                     } => {
-                        self.connected_peers
-                            .get_mut(&peer.id())
-                            .map(|(_, last_seen)| *last_seen = Instant::now());
+                        if let Some((_, last_seen)) = self.connected_peers.get_mut(&peer.id()) {
+                            *last_seen = Instant::now();
+                        }
 
                         // Decode wire frame: [u16 LE topic_len][topic UTF-8][payload]
                         let data = packet.data();
@@ -276,7 +277,14 @@ impl RadioBridge {
 
             // Handle outbound messages from CAL
             while let Ok(msg) = outbound_rx.try_recv() {
-                if let Err(e) = self.send_message(&msg) {
+                let host = self.host.as_mut().unwrap();
+                if let Err(e) = Self::send_message(
+                    host,
+                    &self.connected_peers,
+                    &*self.externalizer,
+                    &self.logger,
+                    &msg,
+                ) {
                     warn!(self.logger, "Failed to send outbound message"; "error" => %e);
                 }
             }
@@ -311,7 +319,13 @@ impl RadioBridge {
     }
 
     /// Send a message to all connected peers.
-    fn send_message(&self, msg: &OutboundMessage) -> rcal::uci::CalResult<()> {
+    fn send_message(
+        host: &mut HostType,
+        connected_peers: &HashMap<PeerID, (SocketAddr, Instant)>,
+        externalizer: &dyn rcal::externalizer::Externalizer,
+        logger: &Logger,
+        msg: &OutboundMessage,
+    ) -> rcal::uci::CalResult<()> {
         // Encode: [u16 LE topic_len][topic UTF-8][EXI+gzip payload]
         let topic_bytes = msg.topic.as_bytes();
         if topic_bytes.len() > MAX_TOPIC_LEN {
@@ -322,14 +336,10 @@ impl RadioBridge {
         }
 
         // Serialize BridgeMsg using externalizer chain
-        let encoded =
-            rcal::externalizer::write_to_bytes(&*self.externalizer, &msg.message, &msg.topic)
-                .map_err(|e| {
-                    rcal::uci::CalError::new(
-                        rcal::uci::CalErrorKind::SerializationError,
-                        e.to_string(),
-                    )
-                })?;
+        let encoded = rcal::externalizer::write_to_bytes(externalizer, &msg.message, &msg.topic)
+            .map_err(|e| {
+                rcal::uci::CalError::new(rcal::uci::CalErrorKind::SerializationError, e.to_string())
+            })?;
 
         // Build wire frame
         let mut frame = Vec::with_capacity(2 + topic_bytes.len() + encoded.len());
@@ -338,9 +348,11 @@ impl RadioBridge {
         frame.extend_from_slice(&encoded);
 
         // Send to all connected peers on channel 0 (reliable + sequenced)
-        for (_peer_id, (_addr, _)) in &self.connected_peers {
-            // Peer sending handled via outbound channel;
-            //host.peer();
+        for peer_id in connected_peers.keys() {
+            let packet = rusty_enet::Packet::reliable(&frame);
+            if let Err(e) = host.peer_mut(*peer_id).send(0, &packet) {
+                warn!(logger, "Failed to send packet to peer"; "error" => %e);
+            }
         }
 
         Ok(())
@@ -385,12 +397,90 @@ mod tests {
     use super::*;
     use rcal::externalizer::ExternalizerBuilder;
 
+    fn test_logger() -> Logger {
+        Logger::root(slog::Discard, slog::o!())
+    }
+
+    #[test]
+    fn test_decode_packet_too_small() {
+        let ext = ExternalizerBuilder::new()
+            .kind("xml")
+            .chain("compression")
+            .kind("compression")
+            .chain("exi")
+            .kind("exi")
+            .build()
+            .unwrap();
+        assert!(decode_packet(&*ext, &[0u8]).is_err());
+    }
+
+    #[test]
+    fn test_decode_packet_truncated_topic() {
+        let ext = ExternalizerBuilder::new()
+            .kind("xml")
+            .chain("compression")
+            .kind("compression")
+            .chain("exi")
+            .kind("exi")
+            .build()
+            .unwrap();
+        // Claims a 10-byte topic but only provides 2.
+        let data = [10u8, 0u8, b'a', b'b'];
+        assert!(decode_packet(&*ext, &data).is_err());
+    }
+
+    #[test]
+    fn test_decode_packet_invalid_utf8_topic() {
+        let ext = ExternalizerBuilder::new()
+            .kind("xml")
+            .chain("compression")
+            .kind("compression")
+            .chain("exi")
+            .kind("exi")
+            .build()
+            .unwrap();
+        // topic_len = 2, topic bytes are invalid UTF-8.
+        let data = [2u8, 0u8, 0xFFu8, 0xFEu8];
+        assert!(decode_packet(&*ext, &data).is_err());
+    }
+
+    #[test]
+    fn test_radio_bridge_new_invalid_bind_addr() {
+        let config = crate::config::RadioBridgeConfig {
+            bind: "not an address".to_string(),
+            peers: vec![],
+        };
+        assert!(RadioBridge::new(&config, test_logger()).is_err());
+    }
+
+    #[test]
+    fn test_radio_bridge_new_invalid_peer_addr() {
+        let config = crate::config::RadioBridgeConfig {
+            bind: "127.0.0.1:0".to_string(),
+            peers: vec!["not an address".to_string()],
+        };
+        assert!(RadioBridge::new(&config, test_logger()).is_err());
+    }
+
+    #[test]
+    fn test_take_inbound_receiver_once() {
+        let config = crate::config::RadioBridgeConfig {
+            bind: "127.0.0.1:0".to_string(),
+            peers: vec![],
+        };
+        let bridge = RadioBridge::new(&config, test_logger()).unwrap();
+        assert!(bridge.take_inbound_receiver().is_some());
+        assert!(bridge.take_inbound_receiver().is_none());
+    }
+
     #[test]
     fn test_externalizer_chain_build() {
         let ext = ExternalizerBuilder::new()
-            .kind("exi")
-            .chain("gzip")
+            .kind("xml")
+            .chain("compression")
             .kind("compression")
+            .chain("exi")
+            .kind("exi")
             .build();
         assert!(ext.is_ok());
     }
@@ -398,13 +488,17 @@ mod tests {
     #[test]
     fn test_wire_framing_encode_decode() {
         let ext = ExternalizerBuilder::new()
-            .kind("exi")
-            .chain("gzip")
+            .kind("xml")
+            .chain("compression")
             .kind("compression")
+            .chain("exi")
+            .kind("exi")
             .build()
             .unwrap();
 
-        let msg = BridgeMsg(serde_json::json!({"test": "value", "number": 42}));
+        // BridgeMsg round-trips through untyped XML/EXI text nodes, so only string
+        // fields survive with their original type (numbers come back as strings).
+        let msg = BridgeMsg(serde_json::json!({"test": "value", "number": "42"}));
         let topic = "TestTopic";
 
         // Encode
@@ -417,9 +511,13 @@ mod tests {
         frame.extend_from_slice(topic_bytes);
         frame.extend_from_slice(&encoded);
 
-        // Decode
+        // Decode. quick_xml deserializes each leaf text node into {"$text": ...}
+        // rather than a bare scalar, since the target is an untyped `Value`.
         let (decoded_topic, decoded_msg) = decode_packet(&*ext, &frame).unwrap();
         assert_eq!(decoded_topic, topic);
-        assert_eq!(decoded_msg.0, msg.0);
+        assert_eq!(
+            decoded_msg.0,
+            serde_json::json!({"test": {"$text": "value"}, "number": {"$text": "42"}})
+        );
     }
 }

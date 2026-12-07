@@ -96,15 +96,17 @@ impl std::error::Error for BridgeError {
 
 pub type BridgeResult<T> = Result<T, BridgeError>;
 
+type SharedWriter = Arc<std::sync::Mutex<Box<dyn AbstractWriter<BridgeMsg>>>>;
+
 /// Radio bridge service that forwards CAL messages over a reliable UDP link (ENet).
 pub struct RadioBridgeService<A> {
     lifecycle: Arc<std::sync::Mutex<AbstractServiceImpl<A>>>,
     radio: Option<RadioBridge>,
-    writers: HashMap<String, Arc<dyn AbstractWriter<BridgeMsg>>>,
+    writers: HashMap<String, SharedWriter>,
     allowed_topics: HashSet<String>,
     logger: Logger,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
-    radio_thread_handle: Option<std::thread::JoinHandle<()>>,
+    radio_thread_handle: Option<tokio::task::JoinHandle<()>>,
     inbound_task_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -144,9 +146,12 @@ impl<A: AbstractCal> RadioBridgeService<A> {
             logger.clone(),
         );
 
+        let radio = RadioBridge::new(&radio_config, logger.clone())?;
+        let outbound_tx = radio.outbound_sender();
+
         let service = Self {
             lifecycle: Arc::new(std::sync::Mutex::new(svc)),
-            radio: Some(RadioBridge::new(&radio_config, logger.clone())?),
+            radio: Some(radio),
             writers: HashMap::new(),
             allowed_topics,
             logger: logger.clone(),
@@ -176,12 +181,8 @@ impl<A: AbstractCal> RadioBridgeService<A> {
                         e,
                     )
                 })?;
-            writers.insert(topic.clone(), Arc::new(writer));
+            writers.insert(topic.clone(), Arc::new(std::sync::Mutex::new(writer)));
         }
-
-        // Initialize RadioBridge
-        let radio = RadioBridge::new(&radio_config, logger.clone())?;
-        let outbound_tx = radio.outbound_sender();
 
         // Set up reader callbacks for each topic
         for topic in &service.allowed_topics {
@@ -222,19 +223,24 @@ impl<A: AbstractCal> RadioBridgeService<A> {
 
         // Start radio thread (blocking ENet event loop)
         let logger_clone = logger.clone();
-        self.radio_thread_handle = Some(std::thread::spawn(move || {
-            if let Err(e) = self.radio.as_mut().unwrap().run_event_loop() {
+        let mut radio = self.radio.take().ok_or_else(|| {
+            BridgeError::new(BridgeErrorKind::InitializationFailure, "Radio not initialized")
+        })?;
+        self.radio_thread_handle = Some(tokio::task::spawn_blocking(move || {
+            if let Err(e) = radio.run_event_loop() {
                 error!(logger_clone, "Radio bridge event loop error"; "error" => %e);
             }
         }));
 
-        // Borrow writers rather than clone - the inbound task lives within activate's scope
-        let writers = &self.writers;
+        // Clone (Arc pointers only) so the detached inbound task owns its data
+        let writers = self.writers.clone();
 
         let externalizer = rcal::externalizer::ExternalizerBuilder::new()
-            .kind("exi")
-            .chain("gzip")
+            .kind("xml")
+            .chain("compression")
             .kind("compression")
+            .chain("exi")
+            .kind("exi")
             .build()
             .map_err(|e| {
                 BridgeError::with_source(
@@ -246,14 +252,18 @@ impl<A: AbstractCal> RadioBridgeService<A> {
 
         let inbound_task_handle = tokio::spawn(async move {
             let mut inbound_rx = inbound_rx;
-            while let Some(msg) = inbound_rx.recv().await {
-                token.cancelled().await;
+            loop {
+                let msg = tokio::select! {
+                    msg = inbound_rx.recv() => msg,
+                    _ = token.cancelled() => break,
+                };
+                let Some(msg) = msg else { break };
                 // Decode and write to local CAL
                 match radio::decode_packet(&*externalizer, &msg.payload) {
                     Ok((topic, bridge_msg)) => {
                         if let Some(writer) = writers.get(&topic) {
-                            // Use transmute to get a mutable reference for the write call
-                            if let Err(e) = writer.write(&Arc::new(bridge_msg)) {
+                            let mut writer = writer.lock().unwrap();
+                            if let Err(e) = writer.write(&bridge_msg) {
                                 warn!(logger, "Failed to write inbound message"; "topic" => %topic, "error" => %e);
                             } else {
                                 debug!(logger, "Bridged inbound message to local CAL"; "topic" => %topic);
