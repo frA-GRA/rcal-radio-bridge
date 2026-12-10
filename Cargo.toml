@@ -12,7 +12,6 @@ path = "src/bin/rcal_radio_bridge.rs"
 rcal        = { version = "3", features = ["service","bridge","exi","compression","dds"] }
 rcal_macros = { version = "3" }
 rusty_enet  = "0.3"
-glob        = "0.3"
 tokio       = { version = "1", features = ["full"] }
 tokio-util  = { version = "0.7", features = ["default", "rt"] }
 serde       = { version = "1", features = ["derive"] }

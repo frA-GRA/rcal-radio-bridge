@@ -2,18 +2,38 @@ pub mod config;
 pub mod radio;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use slog::{debug, error, info, warn, Logger};
 
-use rcal::bridge::BridgeMsg;
-use rcal::cal::{AbstractCal, AbstractWriter, TopicQos};
+use rcal::cal::{AbstractCal, TopicQos};
 use rcal::calconfig::CalConfig;
+use rcal::externalizer::{read_from_bytes, write_to_bytes, Externalizer, ExternalizerBuilder};
 use rcal::service::{AbstractService, AbstractServiceImpl};
-use rcal::uci::CalMessage;
+use rcal::uci::types::*;
 
 use config::RadioBridgeConfig;
 use radio::{OutboundMessage, RadioBridge};
+
+/// Build the externalizer used for the ENet "radio" links between radio bridge
+/// instances. The chain is `exi(compression(xml))`: XML serializes the concrete
+/// UCI message, gzip compresses it, and EXI encodes the result for the wire.
+/// Both ends of a radio link use this identical chain so messages round-trip.
+fn radio_externalizer() -> rcal::uci::CalResult<Box<dyn Externalizer>> {
+    ExternalizerBuilder::new()
+        .kind("xml")
+        .chain("compression")
+        .kind("compression")
+        .chain("exi")
+        .kind("exi")
+        .build()
+}
+
+/// Build a fresh externalizer instance. Each closure/task gets its own copy
+/// because `Externalizer` is `Send + Sync` but not `Clone`.
+fn ext() -> Box<dyn Externalizer> {
+    radio_externalizer().expect("radio externalizer builds")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeErrorKind {
@@ -60,12 +80,10 @@ impl BridgeError {
         }
     }
 
-    /// Returns the error classification.
     pub fn kind(&self) -> &BridgeErrorKind {
         &self.kind
     }
 
-    /// Returns the human-readable error description.
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -96,15 +114,19 @@ impl std::error::Error for BridgeError {
 
 pub type BridgeResult<T> = Result<T, BridgeError>;
 
-type SharedWriter = Arc<std::sync::Mutex<Box<dyn AbstractWriter<BridgeMsg>>>>;
+/// Type-erased per-topic DDS writer: deserializes incoming ENet bytes as the
+/// topic's concrete message type, then writes to the local CAL transport
+/// (DDS, whose serialization is handled by dust_dds using the externalizer
+/// configured in CalConfig.toml).
+type SharedWriter = Arc<Mutex<Box<dyn Fn(&[u8]) + Send + Sync>>>;
 
-/// Radio bridge service that forwards CAL messages over a reliable UDP link (ENet).
 pub struct RadioBridgeService<A> {
-    lifecycle: Arc<std::sync::Mutex<AbstractServiceImpl<A>>>,
-    radio: Option<RadioBridge>,
+    lifecycle: Arc<Mutex<AbstractServiceImpl<A>>>,
     writers: HashMap<String, SharedWriter>,
     allowed_topics: HashSet<String>,
     logger: Logger,
+    radio: Option<RadioBridge>,
+    outbound_tx: tokio::sync::mpsc::Sender<OutboundMessage>,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
     radio_thread_handle: Option<tokio::task::JoinHandle<()>>,
     inbound_task_handle: Option<tokio::task::JoinHandle<()>>,
@@ -145,59 +167,103 @@ impl<A: AbstractCal> RadioBridgeService<A> {
             Arc::clone(&cal_config),
             logger.clone(),
         );
+        let lifecycle = Arc::new(Mutex::new(svc));
 
         let radio = RadioBridge::new(&radio_config, logger.clone())?;
-        let outbound_tx = radio.outbound_sender();
 
-        let service = Self {
-            lifecycle: Arc::new(std::sync::Mutex::new(svc)),
+        let (outbound_tx, _outbound_rx) = tokio::sync::mpsc::channel(1024);
+
+        let mut writers: HashMap<String, SharedWriter> = HashMap::new();
+
+        // Register a concrete-typed reader + writer for each configured topic.
+        // The reader deserializes DDS messages as the topic's concrete type
+        // (dust_dds uses the externalizer from CalConfig.toml for DDS) and
+        // forwards the serialized bytes over ENet using the radio externalizer;
+        // the writer does the reverse for inbound ENet messages.
+        macro_rules! reg {
+            ($ty:ty, $topic:expr) => {{
+                let log_create_reader = logger.clone();
+                // ── DDS writer: ENet bytes -> concrete type -> local CAL (DDS) ─────
+                {
+                    let mut lc = lifecycle.lock().unwrap();
+                    let writer = lc
+                        .create_writer::<$ty>($topic, TopicQos::default())
+                        .map_err(|e| {
+                            BridgeError::with_source(
+                                BridgeErrorKind::InitializationFailure,
+                                format!("Failed to create writer for {}", $topic),
+                                e,
+                            )
+                        })?;
+                    let log_writer = logger.clone();
+                    let writer = Arc::new(Mutex::new(writer));
+                    writers.insert(
+                        $topic.to_string(),
+                        Arc::new(Mutex::new(Box::new(move |payload: &[u8]| {
+                            let Ok(msg) = read_from_bytes::<$ty>(&*ext(), payload) else {
+                                return;
+                            };
+                            let mut w = writer.lock().unwrap();
+                            if let Err(e) = w.write(&msg) {
+                                warn!(
+                                    log_writer,
+                                    "Failed to write inbound message";
+                                    "topic" => $topic,
+                                    "error" => %e
+                                );
+                            }
+                        }))),
+                    );
+                }
+                // ── DDS reader: concrete type -> ENet bytes -> outbound ─────
+                {
+                    let tx = outbound_tx.clone();
+                    if let Err(e) = lifecycle.lock().unwrap().create_reader::<$ty, _>(
+                        $topic,
+                        TopicQos::default(),
+                        move |msg, topic| {
+                            let Ok(bytes) = write_to_bytes(&*ext(), &**msg, topic) else {
+                                return;
+                            };
+                            let _ = tx.send(OutboundMessage {
+                                topic: topic.to_string(),
+                                payload: bytes,
+                            });
+                            eprintln!(
+                                "RADIO_BRIDGE_DEBUG: DDS reader received {} from DDS, forwarding over ENet",
+                                topic
+                            );                        },
+                    ) {
+                        warn!(
+                            log_create_reader,
+                            "create_reader failed";
+                            "topic" => $topic,
+                            "error" => %e
+                        );
+                    }
+                }};
+            };
+        }
+
+        reg!(PositionReport_, "PositionReport");
+        reg!(SystemStatus_, "SystemStatus");
+        reg!(NavigationReport_, "NavigationReport");
+        reg!(FlightCapabilityStatus_, "FlightCapabilityStatus");
+        reg!(FlightActivity_, "FlightActivity");
+        reg!(SubsystemStatus_, "SubsystemStatus");
+        reg!(ServiceStatus_, "ServiceStatus");
+
+        Ok(Self {
+            lifecycle,
             radio: Some(radio),
-            writers: HashMap::new(),
+            writers,
             allowed_topics,
-            logger: logger.clone(),
+            logger,
+            outbound_tx,
             cancel_token: None,
             radio_thread_handle: None,
             inbound_task_handle: None,
-        };
-
-        // Create BridgeMsg writers for each allowed topic
-        let mut writers = HashMap::new();
-        for topic in &service.allowed_topics {
-            let mut lifecycle = service.lifecycle.lock().map_err(|_e| {
-                BridgeError::new(BridgeErrorKind::OtherError, "Can't lock service.")
-            })?;
-            let writer = lifecycle
-                .create_writer::<BridgeMsg>(
-                    topic,
-                    TopicQos {
-                        reliability: rcal::cal::Reliability::Reliable,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| {
-                    BridgeError::with_source(
-                        BridgeErrorKind::InitializationFailure,
-                        format!("Failed to create writer for {topic}"),
-                        e,
-                    )
-                })?;
-            writers.insert(topic.clone(), Arc::new(std::sync::Mutex::new(writer)));
-        }
-
-        // Set up reader callbacks for each topic
-        for topic in &service.allowed_topics {
-            let outbound_tx = outbound_tx.clone();
-            let topic_name = topic.clone();
-            let outbound = OutboundMessage {
-                topic: topic_name.clone(),
-                message: BridgeMsg::cal_create(),
-            };
-            if let Err(e) = outbound_tx.blocking_send(outbound) {
-                // Log but don't panic - channel might be full or closed
-                error!(logger, "RadioBridge outbound channel error: {e}");
-            }
-        }
-        Ok(service)
+        })
     }
 
     /// Activate the service (start inbound message processing).
@@ -232,23 +298,8 @@ impl<A: AbstractCal> RadioBridgeService<A> {
             }
         }));
 
-        // Clone (Arc pointers only) so the detached inbound task owns its data
+        // Clone writers for the detached inbound task
         let writers = self.writers.clone();
-
-        let externalizer = rcal::externalizer::ExternalizerBuilder::new()
-            .kind("xml")
-            .chain("compression")
-            .kind("compression")
-            .chain("exi")
-            .kind("exi")
-            .build()
-            .map_err(|e| {
-                BridgeError::with_source(
-                    BridgeErrorKind::OtherError,
-                    "Can't initialize compressed exi",
-                    e,
-                )
-            })?;
 
         let inbound_task_handle = tokio::spawn(async move {
             let mut inbound_rx = inbound_rx;
@@ -258,16 +309,12 @@ impl<A: AbstractCal> RadioBridgeService<A> {
                     _ = token.cancelled() => break,
                 };
                 let Some(msg) = msg else { break };
-                // Decode and write to local CAL
-                match radio::decode_packet(&*externalizer, &msg.payload) {
-                    Ok((topic, bridge_msg)) => {
+                // Decode wire frame: [u16 LE topic_len][topic UTF-8][payload]
+                match radio::decode_packet(&*ext(), &msg.payload) {
+                    Ok((topic, payload)) => {
                         if let Some(writer) = writers.get(&topic) {
                             let mut writer = writer.lock().unwrap();
-                            if let Err(e) = writer.write(&bridge_msg) {
-                                warn!(logger, "Failed to write inbound message"; "topic" => %topic, "error" => %e);
-                            } else {
-                                debug!(logger, "Bridged inbound message to local CAL"; "topic" => %topic);
-                            }
+                            writer(&payload);
                         } else {
                             debug!(logger, "Received message for non-configured topic, dropping"; "topic" => %topic);
                         }
@@ -282,8 +329,7 @@ impl<A: AbstractCal> RadioBridgeService<A> {
         self.cancel_token = Some(cancel_token);
         self.inbound_task_handle = Some(inbound_task_handle);
 
-        let mut lc = self.lifecycle.as_ref().lock().unwrap();
-        lc.activate()?;
+        self.lifecycle.lock().unwrap().activate()?;
         Ok(())
     }
 

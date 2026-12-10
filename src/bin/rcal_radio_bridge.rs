@@ -13,10 +13,10 @@ async fn main() -> CalResult<()> {
 
     let config = Arc::new(rcal_config);
 
-    let radio_cfg: RadioBridgeConfig = config.get_extension("radio").map_err(|e| {
+    let radio_cfg: RadioBridgeConfig = config.get_extension("radio_bridge").map_err(|e| {
         CalError::new(
             CalErrorKind::InitializationFailure,
-            format!("missing [radio] section in config: {e}"),
+            format!("missing [radio_bridge] section in config: {e}"),
         )
     })?;
 
@@ -41,7 +41,7 @@ async fn main() -> CalResult<()> {
         "peers" => format!("{:?}", &radio_cfg.peers));
 
     let mut bridge = RadioBridgeService::new(
-        "radio_bridge",
+        "RadioBridge",
         bus,
         Arc::clone(&config),
         root_logger.clone(),
