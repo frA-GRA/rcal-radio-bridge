@@ -170,88 +170,109 @@ impl<A: AbstractCal> RadioBridgeService<A> {
         let lifecycle = Arc::new(Mutex::new(svc));
 
         let radio = RadioBridge::new(&radio_config, logger.clone())?;
-
-        let (outbound_tx, _outbound_rx) = tokio::sync::mpsc::channel(1024);
+        // Use RadioBridge's own outbound_tx so that the ENet event loop
+        // (run_event_loop, which reads from radio.outbound_rx) can forward
+        // DDS reader messages over the radio link. Creating a separate channel
+        // here would orphan the messages: nothing reads from _outbound_rx.
+        let outbound_tx = radio.outbound_tx.clone();
 
         let mut writers: HashMap<String, SharedWriter> = HashMap::new();
 
-        // Register a concrete-typed reader + writer for each configured topic.
-        // The reader deserializes DDS messages as the topic's concrete type
-        // (dust_dds uses the externalizer from CalConfig.toml for DDS) and
-        // forwards the serialized bytes over ENet using the radio externalizer;
-        // the writer does the reverse for inbound ENet messages.
-        macro_rules! reg {
+        // Register readers first, then writers. dust_dds only matches writers
+        // with readers at writer creation time (process_discovered_readers);
+        // it never re-matches when a new reader is discovered later. Creating
+        // all readers before any writer ensures each writer sees all remote
+        // readers when it is created. A short delay between passes lets SEDP
+        // reader announcements propagate across the network.
+        macro_rules! reg_reader {
             ($ty:ty, $topic:expr) => {{
-                let log_create_reader = logger.clone();
-                // ── DDS writer: ENet bytes -> concrete type -> local CAL (DDS) ─────
-                {
-                    let mut lc = lifecycle.lock().unwrap();
-                    let writer = lc
-                        .create_writer::<$ty>($topic, TopicQos::default())
-                        .map_err(|e| {
-                            BridgeError::with_source(
-                                BridgeErrorKind::InitializationFailure,
-                                format!("Failed to create writer for {}", $topic),
-                                e,
-                            )
-                        })?;
-                    let log_writer = logger.clone();
-                    let writer = Arc::new(Mutex::new(writer));
-                    writers.insert(
-                        $topic.to_string(),
-                        Arc::new(Mutex::new(Box::new(move |payload: &[u8]| {
-                            let Ok(msg) = read_from_bytes::<$ty>(&*ext(), payload) else {
-                                return;
-                            };
-                            let mut w = writer.lock().unwrap();
-                            if let Err(e) = w.write(&msg) {
-                                warn!(
-                                    log_writer,
-                                    "Failed to write inbound message";
-                                    "topic" => $topic,
-                                    "error" => %e
-                                );
-                            }
-                        }))),
+                let log_writer = logger.clone();
+                let tx = outbound_tx.clone();
+                if let Err(e) = lifecycle.lock().unwrap().create_reader::<$ty, _>(
+                    $topic,
+                    TopicQos::default(),
+                    move |msg, topic| {
+                        let Ok(bytes) = write_to_bytes(&*ext(), &**msg, topic) else {
+                            return;
+                        };
+                        // NOTE: tx.send() is async and must be awaited. The reader
+                        // callback is sync, so use try_send() (non-blocking) to
+                        // enqueue the message for the ENet event loop to forward.
+                        let _ = tx.try_send(OutboundMessage {
+                            topic: topic.to_string(),
+                            payload: bytes,
+                        });
+                    },
+                ) {
+                    warn!(
+                        log_writer,
+                        "create_reader failed";
+                        "topic" => $topic,
+                        "error" => %e
                     );
-                }
-                // ── DDS reader: concrete type -> ENet bytes -> outbound ─────
-                {
-                    let tx = outbound_tx.clone();
-                    if let Err(e) = lifecycle.lock().unwrap().create_reader::<$ty, _>(
-                        $topic,
-                        TopicQos::default(),
-                        move |msg, topic| {
-                            let Ok(bytes) = write_to_bytes(&*ext(), &**msg, topic) else {
-                                return;
-                            };
-                            let _ = tx.send(OutboundMessage {
-                                topic: topic.to_string(),
-                                payload: bytes,
-                            });
-                            eprintln!(
-                                "RADIO_BRIDGE_DEBUG: DDS reader received {} from DDS, forwarding over ENet",
-                                topic
-                            );                        },
-                    ) {
-                        warn!(
-                            log_create_reader,
-                            "create_reader failed";
-                            "topic" => $topic,
-                            "error" => %e
-                        );
-                    }
-                }};
+                }}
             };
         }
 
-        reg!(PositionReport_, "PositionReport");
-        reg!(SystemStatus_, "SystemStatus");
-        reg!(NavigationReport_, "NavigationReport");
-        reg!(FlightCapabilityStatus_, "FlightCapabilityStatus");
-        reg!(FlightActivity_, "FlightActivity");
-        reg!(SubsystemStatus_, "SubsystemStatus");
-        reg!(ServiceStatus_, "ServiceStatus");
+        macro_rules! reg_writer {
+            ($ty:ty, $topic:expr) => {{
+                let log_writer = logger.clone();
+                let mut lc = lifecycle.lock().unwrap();
+                let writer = lc
+                    .create_writer::<$ty>($topic, TopicQos::default())
+                    .map_err(|e| {
+                        BridgeError::with_source(
+                            BridgeErrorKind::InitializationFailure,
+                            format!("Failed to create writer for {}", $topic),
+                            e,
+                        )
+                    })?;
+                let writer = Arc::new(Mutex::new(writer));
+                writers.insert(
+                    $topic.to_string(),
+                    Arc::new(Mutex::new(Box::new(move |payload: &[u8]| {
+                        let Ok(msg) = read_from_bytes::<$ty>(&*ext(), payload) else {
+                            return;
+                        };
+                        let mut w = writer.lock().unwrap();
+                        if let Err(e) = w.write(&msg) {
+                            warn!(
+                                log_writer,
+                                "Failed to write inbound message";
+                                "topic" => $topic,
+                                "error" => %e
+                            );
+                        }
+                    }))),
+                );
+            }};
+        }
+
+
+        // Pass 1: create all readers.
+        reg_reader!(PositionReport_, "PositionReport");
+        reg_reader!(SystemStatus_, "SystemStatus");
+        reg_reader!(NavigationReport_, "NavigationReport");
+        reg_reader!(FlightCapabilityStatus_, "FlightCapabilityStatus");
+        reg_reader!(FlightActivity_, "FlightActivity");
+        reg_reader!(SubsystemStatus_, "SubsystemStatus");
+        reg_reader!(ServiceStatus_, "ServiceStatus");
+
+        // Let SEDP reader announcements propagate before creating writers.
+        // 15s gives remote participants (e.g. oms_ingest) ample time to create
+        // their readers and announce them via SEDP. Without this, writers may be
+        // created before remote readers are discovered, and dust_dds never
+        // re-matches writers with readers discovered after writer creation.
+        std::thread::sleep(std::time::Duration::from_secs(15));
+
+        // Pass 2: create all writers.
+        reg_writer!(PositionReport_, "PositionReport");
+        reg_writer!(SystemStatus_, "SystemStatus");
+        reg_writer!(NavigationReport_, "NavigationReport");
+        reg_writer!(FlightCapabilityStatus_, "FlightCapabilityStatus");
+        reg_writer!(FlightActivity_, "FlightActivity");
+        reg_writer!(SubsystemStatus_, "SubsystemStatus");
+        reg_writer!(ServiceStatus_, "ServiceStatus");
 
         Ok(Self {
             lifecycle,
@@ -309,19 +330,15 @@ impl<A: AbstractCal> RadioBridgeService<A> {
                     _ = token.cancelled() => break,
                 };
                 let Some(msg) = msg else { break };
-                // Decode wire frame: [u16 LE topic_len][topic UTF-8][payload]
-                match radio::decode_packet(&*ext(), &msg.payload) {
-                    Ok((topic, payload)) => {
-                        if let Some(writer) = writers.get(&topic) {
-                            let mut writer = writer.lock().unwrap();
-                            writer(&payload);
-                        } else {
-                            debug!(logger, "Received message for non-configured topic, dropping"; "topic" => %topic);
-                        }
-                    }
-                    Err(e) => {
-                        warn!(logger, "Failed to decode inbound packet"; "error" => %e)
-                    }
+                // The radio thread already split the wire frame into topic and
+                // payload in InboundMessage. Use them directly instead of
+                // re-parsing with decode_packet (which expects the full wire
+                // frame [u16 LE topic_len][topic UTF-8][payload]).
+                if let Some(writer) = writers.get(&msg.topic) {
+                    let writer = writer.lock().unwrap();
+                    writer(&msg.payload);
+                } else {
+                    debug!(logger, "Received message for non-configured topic, dropping"; "topic" => %msg.topic);
                 }
             }
         });
